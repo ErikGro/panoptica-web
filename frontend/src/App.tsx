@@ -1,11 +1,17 @@
-import { useEffect, useRef, useState } from 'react'
-import type { ChangeEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { ChangeEvent, CSSProperties, RefCallback, RefObject } from 'react'
 import { Stage, Layer, Image as KonvaImage, Line, Circle, Rect, RegularPolygon, Star, Transformer } from 'react-konva'
+import type { KonvaNodeEvents } from 'react-konva'
 import type Konva from 'konva'
+import ResultsPanel from './ResultsPanel'
+import EvaluationSettingsControls from './EvaluationSettings'
+import type { SettingsDraft } from './EvaluationSettings'
+import { fetchJson, parseEvalResult, parseMetricList } from './api'
+import type { Criterion, Evaluation, EvaluationConfig, MetricInfo } from './api'
 
 type MaskId = 'pred' | 'ref'
 type ShapeKind = 'circle' | 'square' | 'triangle' | 'star'
-type Tool = 'brush' | 'eraser' | 'select' | ShapeKind
+type Tool = 'brush' | 'eraser' | 'shape' | 'select'
 
 interface BaseItem {
   id: string
@@ -31,16 +37,29 @@ interface Snapshot {
   ref: Item[]
 }
 
-type EvalResult = Record<string, number | string | null>
-
 const PRED_COLOR = '#EDBC4F' // prediction — gold
 const REF_COLOR = '#4D9CC8' // reference — blue
-const SELECTION_COLOR = '#1e293b' // slate-800 — selection UI
+// Selection handles are drawn by Konva, so they can't use the CSS colour tokens.
+const SELECTION_COLORS = {
+  light: { stroke: '#1e293b', fill: '#ffffff' },
+  dark: { stroke: '#e2e8f0', fill: '#1e293b' },
+}
+const MASK_ACTIVE_STYLE: Record<MaskId, CSSProperties> = {
+  pred: { backgroundColor: PRED_COLOR, color: '#1e293b' },
+  ref: { backgroundColor: REF_COLOR, color: '#ffffff' },
+}
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 const MAX_STAGE_WIDTH = 900
+const TOOLBAR_WIDTH = 192 // must match md:w-48 on the toolbar
+const ROW_GAP = 16
 const MAX_HISTORY = 50
 const DEFAULT_SHAPE_RADIUS = 30 // size of a shape created by a click (no drag)
-const MIN_SHAPE_RADIUS = 4
+const DEFAULT_SETTINGS_DRAFT: SettingsDraft = {
+  matchingMetric: 'IOU',
+  matchingThreshold: '0.5',
+  decisionMetric: 'IOU',
+  decisionThreshold: '0.5',
+}
 
 export default function App() {
   const [image, setImage] = useState<HTMLImageElement | null>(null)
@@ -48,6 +67,7 @@ export default function App() {
 
   const [activeMask, setActiveMask] = useState<MaskId>('pred')
   const [tool, setTool] = useState<Tool>('brush')
+  const [shapeKind, setShapeKind] = useState<ShapeKind>('star')
   const [brushSize, setBrushSize] = useState(24)
 
   const [predLines, setPredLines] = useState<Item[]>([])
@@ -57,15 +77,28 @@ export default function App() {
   const [undoStack, setUndoStack] = useState<Snapshot[]>([])
   const [redoStack, setRedoStack] = useState<Snapshot[]>([])
 
-  const [result, setResult] = useState<EvalResult | null>(null)
+  const [result, setResult] = useState<Evaluation | null>(null)
+  const [metrics, setMetrics] = useState<MetricInfo[] | null>(null)
+  const [settingsDraft, setSettingsDraft] = useState<SettingsDraft>(DEFAULT_SETTINGS_DRAFT)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   const stageRef = useRef<Konva.Stage>(null)
+  const canvasColumnRef = useRef<HTMLDivElement>(null)
+  const selectionColors = SELECTION_COLORS[usePrefersDark() ? 'dark' : 'light']
+  const canvasColumnWidth = useElementWidth(canvasColumnRef)
+  // The stage keeps its logical size (the mask resolution); only its display shrinks to fit.
+  const displayScale = canvasColumnWidth === null ? 1 : Math.min(1, canvasColumnWidth / stageSize.width)
+  const displayWidth = stageSize.width * displayScale
+  const displayHeight = stageSize.height * displayScale
   const predLayerRef = useRef<Konva.Layer>(null)
   const refLayerRef = useRef<Konva.Layer>(null)
   const uiLayerRef = useRef<Konva.Layer>(null)
   const cursorRef = useRef<Konva.Circle>(null)
+  const shapePreviewRef = useRef<Konva.Shape | null>(null)
+  const setShapePreviewNode = useCallback((node: Konva.Shape | null) => {
+    shapePreviewRef.current = node
+  }, [])
   const transformerRef = useRef<Konva.Transformer>(null)
   const isDrawing = useRef(false)
   const isErasing = useRef(false)
@@ -89,10 +122,6 @@ export default function App() {
 
   function newShape(kind: ShapeKind, x: number, y: number): ShapeItem {
     return { id: nextId(), kind, x, y, radius: DEFAULT_SHAPE_RADIUS, rotation: 0, scaleX: 1, scaleY: 1 }
-  }
-
-  function isShapeTool(t: Tool): t is ShapeKind {
-    return t === 'circle' || t === 'square' || t === 'triangle' || t === 'star'
   }
 
   // Selection is scoped to the active mask, so changing mask/tool clears it.
@@ -141,19 +170,26 @@ export default function App() {
   }
 
   // ---- selection helpers ---------------------------------------------------
-  function selectStroke(id: string, shift: boolean) {
+  // Runs on press, before Konva starts a drag, so the pressed item can be dragged right away.
+  function selectOnPress(id: string, shift: boolean) {
     setSelectedIds((prev) => {
       if (shift) return prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-      return [id]
+      return prev.includes(id) ? prev : [id]
     })
   }
 
-  function commitNodeAttrs() {
+  // Konva fires click only when the press didn't turn into a drag.
+  function narrowSelectionOnClick(id: string, shift: boolean) {
+    if (shift) return
+    setSelectedIds((prev) => (prev.length > 1 && prev.includes(id) ? [id] : prev))
+  }
+
+  function commitNodeAttrs(ids: string[]) {
     const stage = stageRef.current
     if (!stage) return
     setActiveLines((prev) =>
       prev.map((s) => {
-        if (!selectedIds.includes(s.id)) return s
+        if (!ids.includes(s.id)) return s
         const node = stage.findOne('#' + s.id)
         if (!node) return s
         return {
@@ -201,12 +237,14 @@ export default function App() {
       eraseAtPointer()
       return
     }
-    const pos = stageRef.current?.getPointerPosition()
+    const pos = stageRef.current?.getRelativePointerPosition()
     if (!pos) return
     pushHistory()
-    if (isShapeTool(tool)) {
+    if (tool === 'shape') {
       isShaping.current = true
-      setActiveLines((prev) => [...prev, newShape(tool, pos.x, pos.y)])
+      shapePreviewRef.current?.visible(false)
+      uiLayerRef.current?.batchDraw()
+      setActiveLines((prev) => [...prev, newShape(shapeKind, pos.x, pos.y)])
       return
     }
     isDrawing.current = true
@@ -215,11 +253,17 @@ export default function App() {
   }
 
   function handlePointerMove() {
-    const pos = stageRef.current?.getPointerPosition()
+    const pos = stageRef.current?.getRelativePointerPosition()
     const cursor = cursorRef.current
     if (cursor && pos && (tool === 'brush' || tool === 'eraser')) {
       cursor.position({ x: pos.x, y: pos.y })
       cursor.visible(true)
+      uiLayerRef.current?.batchDraw()
+    }
+    const preview = shapePreviewRef.current
+    if (preview && pos && tool === 'shape' && !isShaping.current) {
+      preview.position({ x: pos.x, y: pos.y })
+      preview.visible(true)
       uiLayerRef.current?.batchDraw()
     }
     if (tool === 'eraser') {
@@ -227,12 +271,12 @@ export default function App() {
       return
     }
     if (isShaping.current && pos) {
-      // Drag out from the click point: radius = distance dragged.
+      // Grows from the default size by the distance dragged from the press point.
       setActiveLines((prev) => {
         if (prev.length === 0) return prev
         const last = prev[prev.length - 1]
         if (last.kind === 'stroke') return prev
-        const radius = Math.max(MIN_SHAPE_RADIUS, Math.hypot(pos.x - last.x, pos.y - last.y))
+        const radius = DEFAULT_SHAPE_RADIUS + Math.hypot(pos.x - last.x, pos.y - last.y)
         return [...prev.slice(0, -1), { ...last, radius }]
       })
       return
@@ -258,17 +302,18 @@ export default function App() {
     isErasing.current = false
     isShaping.current = false
     cursorRef.current?.visible(false)
+    shapePreviewRef.current?.visible(false)
     uiLayerRef.current?.batchDraw()
   }
 
   // ---- move / transform (select mode) --------------------------------------
-  function handleDragStart() {
+  function handleDragStart(draggedId: string) {
     if (tool !== 'select') return
     // NB: no setState here — re-rendering mid-gesture breaks the drag/Transformer.
     const stage = stageRef.current
     const map = new Map<string, { x: number; y: number }>()
     if (stage) {
-      for (const id of selectedIds) {
+      for (const id of new Set([...selectedIds, draggedId])) {
         const node = stage.findOne('#' + id)
         if (node) map.set(id, { x: node.x(), y: node.y() })
       }
@@ -277,7 +322,7 @@ export default function App() {
   }
 
   function handleDragMove(e: Konva.KonvaEventObject<DragEvent>, draggedId: string) {
-    if (tool !== 'select' || selectedIds.length <= 1) return
+    if (tool !== 'select') return
     const stage = stageRef.current
     const start = dragStart.current
     if (!stage || !start) return
@@ -285,25 +330,23 @@ export default function App() {
     if (!draggedStart) return
     const dx = e.target.x() - draggedStart.x
     const dy = e.target.y() - draggedStart.y
-    for (const id of selectedIds) {
+    for (const [id, s] of start) {
       if (id === draggedId) continue
-      const other = stage.findOne('#' + id)
-      const s = start.get(id)
-      if (other && s) other.position({ x: s.x + dx, y: s.y + dy })
+      stage.findOne('#' + id)?.position({ x: s.x + dx, y: s.y + dy })
     }
   }
 
-  function handleDragEnd() {
+  function handleDragEnd(draggedId: string) {
     if (tool !== 'select') return
     // predLines/refLines are still the pre-gesture state here, so snapshot now.
     pushHistory()
-    commitNodeAttrs()
+    commitNodeAttrs([...new Set([...(dragStart.current?.keys() ?? []), draggedId])])
     dragStart.current = null
   }
 
   function handleTransformEnd() {
     pushHistory()
-    commitNodeAttrs()
+    commitNodeAttrs(selectedIds)
   }
 
   // ---- image / clear -------------------------------------------------------
@@ -345,6 +388,12 @@ export default function App() {
   }
 
   // ---- effects -------------------------------------------------------------
+  useEffect(() => {
+    fetchJson('/api/metrics')
+      .then((data) => setMetrics(parseMetricList(data)))
+      .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)))
+  }, [])
+
   // Hide the hover cursor until the pointer first enters the canvas.
   useEffect(() => {
     cursorRef.current?.visible(false)
@@ -395,19 +444,25 @@ export default function App() {
 
   // ---- evaluate ------------------------------------------------------------
   async function handleEvaluate() {
+    const stage = stageRef.current
     const predLayer = predLayerRef.current
     const refLayer = refLayerRef.current
-    if (!predLayer || !refLayer) return
+    if (!stage || !predLayer || !refLayer) return
     if (predLines.length === 0 && refLines.length === 0) {
       setError('Draw at least one mask before evaluating.')
       return
     }
+    let config: EvaluationConfig
+    try {
+      config = configFromDraft(settingsDraft, metrics)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      return
+    }
     setLoading(true)
     setError(null)
-    setResult(null)
     try {
-      const predUrl = predLayer.toDataURL({ pixelRatio: 1 })
-      const refUrl = refLayer.toDataURL({ pixelRatio: 1 })
+      const [predUrl, refUrl] = exportLayersAtLogicalSize(stage, [predLayer, refLayer], stageSize)
       const [predBlob, refBlob] = await Promise.all([
         fetch(predUrl).then((r) => r.blob()),
         fetch(refUrl).then((r) => r.blob()),
@@ -415,22 +470,16 @@ export default function App() {
       const form = new FormData()
       form.append('prediction', predBlob, 'prediction.png')
       form.append('reference', refBlob, 'reference.png')
-      const res = await fetch('/api/evaluate', { method: 'POST', body: form })
-      const text = await res.text()
-      let data: EvalResult
-      try {
-        data = JSON.parse(text) as EvalResult
-      } catch {
-        throw new Error(
-          'The API returned a non-JSON response. Make sure the panoptica server is running ' +
-            '(`uv run panoptica-server`) and restart the Vite dev server so the /api proxy is active.',
-        )
+      form.append('matching_metric', config.matching.metric.name)
+      form.append('matching_threshold', String(config.matching.threshold))
+      if (config.decision) {
+        form.append('decision_metric', config.decision.metric.name)
+        form.append('decision_threshold', String(config.decision.threshold))
       }
-      if (!res.ok) {
-        throw new Error(String(data.error ?? `Request failed (${res.status})`))
-      }
-      setResult(data)
+      const data = await fetchJson('/api/evaluate', { method: 'POST', body: form })
+      setResult({ values: parseEvalResult(data), config })
     } catch (err) {
+      setResult(null)
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setLoading(false)
@@ -440,7 +489,6 @@ export default function App() {
   // ---- render helpers ------------------------------------------------------
   function renderItem(s: Item, color: string) {
     const selectable = tool === 'select'
-    const selected = selectable && selectedIds.includes(s.id)
     // Props shared by every item (transform, selection, drag).
     const common = {
       id: s.id,
@@ -450,20 +498,30 @@ export default function App() {
       scaleX: s.scaleX,
       scaleY: s.scaleY,
       opacity: 0.5,
-      draggable: selected,
+      draggable: selectable,
+      onMouseDown: (e: Konva.KonvaEventObject<MouseEvent>) => {
+        if (!selectable) return
+        e.cancelBubble = true
+        selectOnPress(s.id, e.evt.shiftKey)
+      },
+      onTouchStart: (e: Konva.KonvaEventObject<TouchEvent>) => {
+        if (!selectable) return
+        e.cancelBubble = true
+        selectOnPress(s.id, false)
+      },
       onClick: (e: Konva.KonvaEventObject<MouseEvent>) => {
         if (!selectable) return
         e.cancelBubble = true
-        selectStroke(s.id, e.evt.shiftKey)
+        narrowSelectionOnClick(s.id, e.evt.shiftKey)
       },
       onTap: (e: Konva.KonvaEventObject<Event>) => {
         if (!selectable) return
         e.cancelBubble = true
-        selectStroke(s.id, false)
+        narrowSelectionOnClick(s.id, false)
       },
-      onDragStart: handleDragStart,
+      onDragStart: () => handleDragStart(s.id),
       onDragMove: (e: Konva.KonvaEventObject<DragEvent>) => handleDragMove(e, s.id),
-      onDragEnd: handleDragEnd,
+      onDragEnd: () => handleDragEnd(s.id),
     }
     if (s.kind === 'stroke') {
       return (
@@ -479,42 +537,44 @@ export default function App() {
         />
       )
     }
-    // Filled primitive shapes.
-    if (s.kind === 'circle') return <Circle key={s.id} {...common} radius={s.radius} fill={color} />
-    if (s.kind === 'square')
-      return (
-        <Rect
-          key={s.id}
-          {...common}
-          width={s.radius * 2}
-          height={s.radius * 2}
-          offsetX={s.radius}
-          offsetY={s.radius}
-          fill={color}
-        />
-      )
-    if (s.kind === 'triangle')
-      return <RegularPolygon key={s.id} {...common} sides={3} radius={s.radius} fill={color} />
-    return <Star key={s.id} {...common} numPoints={5} innerRadius={s.radius * 0.5} outerRadius={s.radius} fill={color} />
+    return <ShapeNode key={s.id} kind={s.kind} radius={s.radius} {...common} fill={color} />
   }
 
+  const choiceClass = (active: boolean) =>
+    `rounded px-3 py-1.5 text-sm ${active ? 'bg-selected text-on-selected' : 'bg-inset text-fg-muted'}`
+
   const toolBtn = (t: Tool, label: string) => (
+    <button onClick={() => changeTool(t)} className={choiceClass(tool === t)}>
+      {label}
+    </button>
+  )
+
+  const shapeBtn = (kind: ShapeKind, label: string) => (
     <button
-      onClick={() => changeTool(t)}
-      className="rounded px-3 py-1.5 text-sm"
-      style={tool === t ? { backgroundColor: '#1e293b', color: '#fff' } : { backgroundColor: '#f1f5f9', color: '#475569' }}
+      onClick={() => setShapeKind(kind)}
+      className={choiceClass(shapeKind === kind)}
+      aria-label={kind}
     >
       {label}
     </button>
   )
 
+  const maskHalf = (mask: MaskId, label: string) => (
+    <span
+      className={`flex-1 rounded-sm px-1 py-1 ${activeMask === mask ? '' : 'text-fg-muted'}`}
+      style={activeMask === mask ? MASK_ACTIVE_STYLE[mask] : undefined}
+    >
+      {label}
+    </span>
+  )
+
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-800 p-6">
-      <div className="mx-auto max-w-5xl space-y-4">
+    <div className="min-h-screen bg-page p-4 text-fg md:p-6">
+      <div className="mx-auto space-y-4" style={{ maxWidth: TOOLBAR_WIDTH + ROW_GAP + stageSize.width }}>
         <header>
-          <h1 className="text-2xl font-semibold">panoptica mask evaluation — prototype</h1>
-          <p className="text-sm text-slate-500">
-            Optionally load an image, draw a{' '}
+          <h1 className="text-2xl font-semibold">Panoptica Playground</h1>
+          <p className="text-sm text-fg-subtle">
+            Draw a{' '}
             <span className="font-medium" style={{ color: PRED_COLOR }}>
               prediction
             </span>{' '}
@@ -522,189 +582,199 @@ export default function App() {
             <span className="font-medium" style={{ color: REF_COLOR }}>
               reference
             </span>{' '}
-            mask, then evaluate.
+            mask, choose how instances are matched, and see the metrics panoptica computes.
           </p>
         </header>
 
-        {/* Toolbar */}
-        <div className="flex flex-wrap items-center gap-4 rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
-          <div className="flex gap-1">
+        <div className="flex flex-col md:flex-row" style={{ gap: ROW_GAP }}>
+          {/* Toolbar */}
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface p-3 shadow-sm md:w-48 md:shrink-0 md:flex-col md:flex-nowrap md:items-stretch md:gap-3">
             <button
-              onClick={() => changeMask('pred')}
-              className="rounded px-3 py-1.5 text-sm font-medium"
-              style={
-                activeMask === 'pred'
-                  ? { backgroundColor: PRED_COLOR, color: '#1e293b' }
-                  : { backgroundColor: '#f1f5f9', color: '#475569' }
-              }
+              role="switch"
+              aria-checked={activeMask === 'ref'}
+              aria-label="Draw on the reference mask"
+              onClick={() => changeMask(activeMask === 'pred' ? 'ref' : 'pred')}
+              className="flex rounded bg-inset p-1 text-sm font-medium"
             >
-              Prediction
+              {maskHalf('pred', 'Prediction')}
+              {maskHalf('ref', 'Reference')}
             </button>
+
+            <div className="grid grid-cols-4 gap-1 md:grid-cols-2">
+              {toolBtn('shape', 'Shape')}
+              {toolBtn('brush', 'Brush')}
+              {toolBtn('eraser', 'Eraser')}
+              {toolBtn('select', 'Select')}
+            </div>
+
+            <div className="flex min-h-[4.5rem] w-full flex-col justify-center gap-1 rounded bg-page p-2 text-xs text-fg-subtle">
+              {tool === 'brush' && (
+                <label className="flex flex-col gap-1 text-sm text-fg-muted">
+                  <span className="flex justify-between">
+                    Size
+                    <span className="tabular-nums">{brushSize}</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={2}
+                    max={80}
+                    value={brushSize}
+                    onChange={(e) => setBrushSize(Number(e.target.value))}
+                  />
+                </label>
+              )}
+              {tool === 'shape' && (
+                <>
+                  <div className="grid grid-cols-4 gap-1">
+                    {shapeBtn('star', '★')}
+                    {shapeBtn('circle', '●')}
+                    {shapeBtn('square', '■')}
+                    {shapeBtn('triangle', '▲')}
+                  </div>
+                  <p>Drag on the canvas to set the size.</p>
+                </>
+              )}
+              {tool === 'eraser' && <p>Click a stroke or shape to delete it.</p>}
+              {tool === 'select' && <p>Drag to move. Click to select, Shift+click to add, Delete to remove.</p>}
+            </div>
+
+            <div className="grid grid-cols-2 gap-1">
+              <button
+                onClick={undo}
+                disabled={undoStack.length === 0}
+                className="rounded bg-inset px-3 py-1.5 text-sm text-fg-muted hover:bg-inset-hover disabled:opacity-40"
+              >
+                Undo
+              </button>
+              <button
+                onClick={redo}
+                disabled={redoStack.length === 0}
+                className="rounded bg-inset px-3 py-1.5 text-sm text-fg-muted hover:bg-inset-hover disabled:opacity-40"
+              >
+                Redo
+              </button>
+            </div>
+
+            <div className="flex gap-1 md:flex-col">
+              <button
+                onClick={clearActiveMask}
+                className="rounded bg-inset px-3 py-1.5 text-sm text-fg-muted hover:bg-inset-hover"
+              >
+                Clear active mask
+              </button>
+
+              <label className="cursor-pointer rounded bg-inset px-3 py-1.5 text-center text-sm text-fg-muted hover:bg-inset-hover">
+                Load image
+                <input type="file" accept="image/*" onChange={handleImageUpload} className="hidden" />
+              </label>
+
+              <button
+                onClick={clearAll}
+                className="rounded bg-inset px-3 py-1.5 text-sm text-fg-muted hover:bg-inset-hover"
+              >
+                Reset
+              </button>
+            </div>
+
             <button
-              onClick={() => changeMask('ref')}
-              className="rounded px-3 py-1.5 text-sm font-medium"
-              style={
-                activeMask === 'ref'
-                  ? { backgroundColor: REF_COLOR, color: '#fff' }
-                  : { backgroundColor: '#f1f5f9', color: '#475569' }
-              }
+              onClick={handleEvaluate}
+              disabled={loading}
+              className="w-full rounded bg-emerald-600 px-4 py-1.5 md:mt-auto text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
             >
-              Reference
+              {loading ? 'Evaluating…' : 'Evaluate'}
             </button>
           </div>
 
-          <div className="flex gap-1">
-            {toolBtn('brush', 'Brush')}
-            {toolBtn('eraser', 'Eraser')}
-          </div>
-
-          <div className="flex gap-1">
-            {toolBtn('circle', '●')}
-            {toolBtn('square', '■')}
-            {toolBtn('triangle', '▲')}
-            {toolBtn('star', '★')}
-          </div>
-
-          <div className="flex gap-1">{toolBtn('select', 'Select')}</div>
-
-          <label className="flex items-center gap-2 text-sm text-slate-600">
-            Size
-            <input
-              type="range"
-              min={2}
-              max={80}
-              value={brushSize}
-              onChange={(e) => setBrushSize(Number(e.target.value))}
-            />
-            <span className="w-8 tabular-nums">{brushSize}</span>
-          </label>
-
-          <div className="flex gap-1">
-            <button
-              onClick={undo}
-              disabled={undoStack.length === 0}
-              className="rounded bg-slate-100 px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-200 disabled:opacity-40"
+          {/* Canvas */}
+          <div ref={canvasColumnRef} className="min-w-0 flex-1">
+            <div
+              className="rounded-lg border border-line-strong bg-surface shadow-sm"
+              style={{ width: displayWidth, height: displayHeight, touchAction: 'none' }}
             >
-              Undo
-            </button>
-            <button
-              onClick={redo}
-              disabled={redoStack.length === 0}
-              className="rounded bg-slate-100 px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-200 disabled:opacity-40"
-            >
-              Redo
-            </button>
+              <Stage
+                ref={stageRef}
+                width={displayWidth}
+                height={displayHeight}
+                scaleX={displayScale}
+                scaleY={displayScale}
+                onMouseDown={handlePointerDown}
+                onMouseMove={handlePointerMove}
+                onMouseUp={handlePointerUp}
+                onMouseLeave={handlePointerLeave}
+                onTouchStart={handlePointerDown}
+                onTouchMove={handlePointerMove}
+                onTouchEnd={handlePointerUp}
+                className={tool === 'select' ? 'cursor-default' : 'cursor-crosshair'}
+              >
+                <Layer listening={false}>
+                  {image && <KonvaImage image={image} width={stageSize.width} height={stageSize.height} />}
+                </Layer>
+                <Layer
+                  ref={predLayerRef}
+                  listening={(tool === 'select' || tool === 'eraser') && activeMask === 'pred'}
+                >
+                  {predLines.map((s) => renderItem(s, PRED_COLOR))}
+                </Layer>
+                <Layer
+                  ref={refLayerRef}
+                  listening={(tool === 'select' || tool === 'eraser') && activeMask === 'ref'}
+                >
+                  {refLines.map((s) => renderItem(s, REF_COLOR))}
+                </Layer>
+                <Layer ref={uiLayerRef}>
+                  <Circle
+                    ref={cursorRef}
+                    radius={tool === 'eraser' ? 9 : brushSize / 2}
+                    fill={tool === 'eraser' ? undefined : activeColor}
+                    stroke={tool === 'eraser' ? '#ef4444' : undefined}
+                    strokeWidth={tool === 'eraser' ? 2 : 0}
+                    opacity={tool === 'eraser' ? 0.9 : 0.45}
+                    listening={false}
+                  />
+                  {tool === 'shape' && (
+                    <ShapeNode
+                      key={`preview-${shapeKind}`}
+                      ref={setShapePreviewNode}
+                      kind={shapeKind}
+                      radius={DEFAULT_SHAPE_RADIUS}
+                      fill={activeColor}
+                      opacity={0.45}
+                      listening={false}
+                      visible={false}
+                    />
+                  )}
+                  <Transformer
+                    ref={transformerRef}
+                    rotateEnabled
+                    resizeEnabled
+                    ignoreStroke={false}
+                    borderStroke={selectionColors.stroke}
+                    borderDash={[4, 4]}
+                    anchorStroke={selectionColors.stroke}
+                    anchorFill={selectionColors.fill}
+                    anchorSize={8}
+                    onTransformEnd={handleTransformEnd}
+                  />
+                </Layer>
+              </Stage>
+            </div>
           </div>
-
-          <button
-            onClick={clearActiveMask}
-            className="rounded bg-slate-100 px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-200"
-          >
-            Clear active mask
-          </button>
-
-          <label className="cursor-pointer rounded bg-slate-100 px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-200">
-            Load image
-            <input type="file" accept="image/*" onChange={handleImageUpload} className="hidden" />
-          </label>
-
-          <button
-            onClick={clearAll}
-            className="rounded bg-slate-100 px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-200"
-          >
-            Reset
-          </button>
-
-          <button
-            onClick={handleEvaluate}
-            disabled={loading}
-            className="ml-auto rounded bg-emerald-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
-          >
-            {loading ? 'Evaluating…' : 'Evaluate'}
-          </button>
         </div>
 
         {error && (
-          <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</div>
+          <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-900 dark:bg-red-950 dark:text-red-200">{error}</div>
         )}
 
-        <div className="flex flex-wrap gap-4">
-          {/* Canvas */}
-          <div
-            className="inline-block rounded-lg border border-slate-300 bg-white shadow-sm"
-            style={{ width: stageSize.width, height: stageSize.height }}
-          >
-            <Stage
-              ref={stageRef}
-              width={stageSize.width}
-              height={stageSize.height}
-              onMouseDown={handlePointerDown}
-              onMouseMove={handlePointerMove}
-              onMouseUp={handlePointerUp}
-              onMouseLeave={handlePointerLeave}
-              onTouchStart={handlePointerDown}
-              onTouchMove={handlePointerMove}
-              onTouchEnd={handlePointerUp}
-              className={tool === 'select' ? 'cursor-default' : 'cursor-crosshair'}
-            >
-              <Layer listening={false}>
-                {image && <KonvaImage image={image} width={stageSize.width} height={stageSize.height} />}
-              </Layer>
-              <Layer
-                ref={predLayerRef}
-                listening={(tool === 'select' || tool === 'eraser') && activeMask === 'pred'}
-              >
-                {predLines.map((s) => renderItem(s, PRED_COLOR))}
-              </Layer>
-              <Layer
-                ref={refLayerRef}
-                listening={(tool === 'select' || tool === 'eraser') && activeMask === 'ref'}
-              >
-                {refLines.map((s) => renderItem(s, REF_COLOR))}
-              </Layer>
-              <Layer ref={uiLayerRef}>
-                <Circle
-                  ref={cursorRef}
-                  radius={tool === 'eraser' ? 9 : brushSize / 2}
-                  fill={tool === 'eraser' ? undefined : activeColor}
-                  stroke={tool === 'eraser' ? '#ef4444' : undefined}
-                  strokeWidth={tool === 'eraser' ? 2 : 0}
-                  opacity={tool === 'eraser' ? 0.9 : 0.45}
-                  listening={false}
-                />
-                <Transformer
-                  ref={transformerRef}
-                  rotateEnabled
-                  resizeEnabled
-                  ignoreStroke={false}
-                  borderStroke={SELECTION_COLOR}
-                  borderDash={[4, 4]}
-                  anchorStroke={SELECTION_COLOR}
-                  anchorFill="#ffffff"
-                  anchorSize={8}
-                  onTransformEnd={handleTransformEnd}
-                />
-              </Layer>
-            </Stage>
-          </div>
-
-          {/* Results */}
-          <div className="min-w-64 flex-1 rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
-            <h2 className="mb-2 text-sm font-semibold text-slate-700">Result</h2>
-            {result ? (
-              <table className="w-full text-sm">
-                <tbody>
-                  {Object.entries(result).map(([k, v]) => (
-                    <tr key={k} className="border-b border-slate-100 last:border-0">
-                      <td className="py-1 pr-4 font-mono text-slate-500">{k}</td>
-                      <td className="py-1 text-right tabular-nums text-slate-800">{formatValue(v)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            ) : (
-              <p className="text-sm text-slate-400">Draw both masks and click Evaluate.</p>
+        {/* Results */}
+        <div className="rounded-lg border border-line bg-surface p-4 shadow-sm">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+            <h2 className="text-lg font-semibold text-fg-strong">Result</h2>
+            {metrics && (
+              <EvaluationSettingsControls metrics={metrics} draft={settingsDraft} onChange={setSettingsDraft} />
             )}
+          </div>
+          <div className={loading ? 'opacity-50 transition-opacity' : 'transition-opacity'}>
+            <ResultsPanel evaluation={result} />
           </div>
         </div>
       </div>
@@ -712,8 +782,77 @@ export default function App() {
   )
 }
 
-function formatValue(v: number | string | null): string {
-  if (v === null) return '—'
-  if (typeof v === 'number') return Number.isInteger(v) ? String(v) : v.toFixed(4)
-  return v
+function configFromDraft(draft: SettingsDraft, metrics: MetricInfo[] | null): EvaluationConfig {
+  if (!metrics) throw new Error('The metric list has not loaded from the server yet.')
+  return {
+    matching: criterionFromDraft('Matching', draft.matchingMetric, draft.matchingThreshold, metrics),
+    decision:
+      draft.decisionMetric === null
+        ? null
+        : criterionFromDraft('Decision', draft.decisionMetric, draft.decisionThreshold, metrics),
+  }
+}
+
+function criterionFromDraft(label: string, metricName: string, thresholdText: string, metrics: MetricInfo[]): Criterion {
+  const metric = metrics.find((m) => m.name === metricName)
+  if (!metric) throw new Error(`${label}: unknown metric "${metricName}".`)
+  const threshold = Number(thresholdText)
+  if (thresholdText.trim() === '' || !Number.isFinite(threshold)) {
+    throw new Error(`${label} threshold must be a number.`)
+  }
+  return { metric, threshold }
+}
+
+function useElementWidth(ref: RefObject<HTMLElement | null>): number | null {
+  const [width, setWidth] = useState<number | null>(null)
+  useLayoutEffect(() => {
+    const element = ref.current
+    if (!element) return
+    setWidth(element.clientWidth)
+    const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width))
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [ref])
+  return width
+}
+
+// Layers render with the stage's display scale. Export them unscaled at the logical size so the
+// PNGs are exactly the mask resolution on every screen (pixelRatio = 1/scale can round to 699 px).
+function exportLayersAtLogicalSize(
+  stage: Konva.Stage,
+  layers: Konva.Layer[],
+  size: { width: number; height: number },
+): string[] {
+  const displayScale = stage.scale()
+  stage.scale({ x: 1, y: 1 })
+  try {
+    return layers.map((layer) =>
+      layer.toDataURL({ x: 0, y: 0, width: size.width, height: size.height, pixelRatio: 1 }),
+    )
+  } finally {
+    stage.scale(displayScale)
+  }
+}
+
+function usePrefersDark(): boolean {
+  const query = '(prefers-color-scheme: dark)'
+  const [prefersDark, setPrefersDark] = useState(() => window.matchMedia(query).matches)
+  useEffect(() => {
+    const media = window.matchMedia(query)
+    const onChange = (event: MediaQueryListEvent) => setPrefersDark(event.matches)
+    media.addEventListener('change', onChange)
+    return () => media.removeEventListener('change', onChange)
+  }, [])
+  return prefersDark
+}
+
+type ShapeNodeProps = Konva.ShapeConfig &
+  KonvaNodeEvents & { kind: ShapeKind; radius: number; ref?: RefCallback<Konva.Shape> }
+
+// Filled primitive shapes, centred on (x, y) and sized by their circumradius.
+function ShapeNode({ kind, radius, ...props }: ShapeNodeProps) {
+  if (kind === 'circle') return <Circle {...props} radius={radius} />
+  if (kind === 'square') return <Rect {...props} width={radius * 2} height={radius * 2} offsetX={radius} offsetY={radius} />
+  if (kind === 'triangle') return <RegularPolygon {...props} sides={3} radius={radius} />
+  return <Star {...props} numPoints={5} innerRadius={radius * 0.5} outerRadius={radius} />
 }

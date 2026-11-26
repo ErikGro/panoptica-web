@@ -40,12 +40,26 @@ cd server && uv run ruff check
 
 ## API
 
-| Method | Path            | Description                                                                                   |
-| ------ | --------------- | --------------------------------------------------------------------------------------------- |
-| GET    | `/api/health`   | `{"status": "ok"}`                                                                            |
-| POST   | `/api/evaluate` | Multipart form with PNG files `prediction` and `reference` of equal size. Returns the metrics |
+| Method | Path            | Description                                                                                                  |
+| ------ | --------------- | ------------------------------------------------------------------------------------------------------------ |
+| GET    | `/api/health`   | `{"status": "ok"}`                                                                                           |
+| GET    | `/api/metrics`  | `{"metrics": [{"name", "long_name", "increasing"}, ...]}`: the selectable panoptica `Metric`s (see below)    |
+| POST   | `/api/evaluate` | Multipart form, fields below. Returns the metrics                                                           |
 
-For `/api/evaluate`, every non-transparent pixel (alpha channel) counts as foreground. The binary masks are split into instances via connected components and matched by IoU ≥ 0.5 (`server/src/panoptica_server/evaluation.py`).
+Fields of `/api/evaluate`:
+
+| Field                                     | Required                     | Meaning                                                                         |
+| ----------------------------------------- | ---------------------------- | ------------------------------------------------------------------------------- |
+| `prediction`, `reference`                 | yes                          | PNG files of equal size                                                         |
+| `matching_metric`, `matching_threshold`   | yes                          | `NaiveThresholdMatching` metric (a `Metric` name, e.g. `IOU`) and threshold     |
+| `decision_metric`                         | no                           | Re-checks every matched pair after matching. Omit for no decision step          |
+| `decision_threshold`                      | if `decision_metric` is set  | Threshold for `decision_metric`                                                 |
+
+Only metrics that panoptica's default `EdgeCaseHandler` covers are selectable. For the others (CEDI, HD, HD95 and NSD in panoptica 2.1.7), panoptica raises `NotImplementedError` as soon as there are zero true positives.
+
+A pair passes a threshold when the score is ≥ it for metrics where higher is better, and ≤ it otherwise (`increasing` in `/api/metrics`).
+
+Every non-transparent pixel (alpha channel) counts as foreground. The binary masks are split into instances via connected components, then matched and checked as configured (`server/src/panoptica_server/evaluation.py`). The instance metrics are panoptica's default (DSC, IoU, ASSD, RVD) plus the chosen matching and decision metrics.
 The response is panoptica's result dictionary, with non-finite values (NaN/inf) returned as `null`. Errors are always JSON, `{"error": "..."}`, with status 400 for invalid input and 500 for evaluation failures.
 
 ## Deployment

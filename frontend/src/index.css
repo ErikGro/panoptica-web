@@ -1,1 +1,53 @@
 @import "tailwindcss";
+
+/* Semantic colours (Tailwind slate scale), switched by the OS colour scheme. */
+:root {
+  color-scheme: light dark;
+  --page: #f8fafc;
+  --surface: #ffffff;
+  --inset: #f1f5f9;
+  --inset-hover: #e2e8f0;
+  --line: #e2e8f0;
+  --line-strong: #cbd5e1;
+  --fg-strong: #0f172a;
+  --fg: #1e293b;
+  --fg-muted: #475569;
+  --fg-subtle: #64748b;
+  --fg-faint: #94a3b8;
+  --selected: #1e293b;
+  --on-selected: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #0f172a;
+    --surface: #1e293b;
+    --inset: #334155;
+    --inset-hover: #475569;
+    --line: #334155;
+    --line-strong: #475569;
+    --fg-strong: #f8fafc;
+    --fg: #e2e8f0;
+    --fg-muted: #cbd5e1;
+    --fg-subtle: #94a3b8;
+    --fg-faint: #64748b;
+    --selected: #e2e8f0;
+    --on-selected: #0f172a;
+  }
+}
+
+@theme inline {
+  --color-page: var(--page);
+  --color-surface: var(--surface);
+  --color-inset: var(--inset);
+  --color-inset-hover: var(--inset-hover);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg-strong: var(--fg-strong);
+  --color-fg: var(--fg);
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-subtle: var(--fg-subtle);
+  --color-fg-faint: var(--fg-faint);
+  --color-selected: var(--selected);
+  --color-on-selected: var(--on-selected);
+}
