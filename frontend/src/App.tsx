@@ -66,7 +66,7 @@ export default function App() {
   const [stageSize, setStageSize] = useState({ width: 700, height: 500 })
 
   const [activeMask, setActiveMask] = useState<MaskId>('pred')
-  const [tool, setTool] = useState<Tool>('brush')
+  const [tool, setTool] = useState<Tool>('shape')
   const [shapeKind, setShapeKind] = useState<ShapeKind>('star')
   const [brushSize, setBrushSize] = useState(24)
 
