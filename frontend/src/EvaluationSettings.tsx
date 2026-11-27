@@ -19,7 +19,7 @@ export default function EvaluationSettingsControls({ metrics, draft, onChange }:
   return (
     <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm text-fg-muted">
       <Step
-        label="Matching"
+        label="Matching (MaxBipartiteMatching)"
         metrics={metrics}
         metricName={draft.matchingMetric}
         threshold={draft.matchingThreshold}

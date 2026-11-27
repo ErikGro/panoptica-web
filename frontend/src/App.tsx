@@ -49,7 +49,9 @@ const MASK_ACTIVE_STYLE: Record<MaskId, CSSProperties> = {
   ref: { backgroundColor: REF_COLOR, color: '#ffffff' },
 }
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
-const MAX_STAGE_WIDTH = 900
+const MAX_STAGE_WIDTH = 700
+const MAX_STAGE_HEIGHT = 600
+const DEFAULT_STAGE_SIZE = { width: 700, height: 500 }
 const TOOLBAR_WIDTH = 192 // must match md:w-48 on the toolbar
 const ROW_GAP = 16
 const MAX_HISTORY = 50
@@ -63,7 +65,7 @@ const DEFAULT_SETTINGS_DRAFT: SettingsDraft = {
 
 export default function App() {
   const [image, setImage] = useState<HTMLImageElement | null>(null)
-  const [stageSize, setStageSize] = useState({ width: 700, height: 500 })
+  const [stageSize, setStageSize] = useState(DEFAULT_STAGE_SIZE)
 
   const [activeMask, setActiveMask] = useState<MaskId>('pred')
   const [tool, setTool] = useState<Tool>('shape')
@@ -362,12 +364,17 @@ export default function App() {
     const url = URL.createObjectURL(file)
     const img = new window.Image()
     img.onload = () => {
-      const scale = img.width > MAX_STAGE_WIDTH ? MAX_STAGE_WIDTH / img.width : 1
+      const scale = Math.min(1, MAX_STAGE_WIDTH / img.width, MAX_STAGE_HEIGHT / img.height)
       setStageSize({ width: Math.round(img.width * scale), height: Math.round(img.height * scale) })
       setImage(img)
       URL.revokeObjectURL(url)
     }
     img.src = url
+  }
+
+  function removeImage() {
+    setImage(null)
+    setStageSize(DEFAULT_STAGE_SIZE)
   }
 
   function clearActiveMask() {
@@ -380,6 +387,7 @@ export default function App() {
     setPredLines([])
     setRefLines([])
     setImage(null)
+    setStageSize(DEFAULT_STAGE_SIZE)
     setResult(null)
     setError(null)
     setSelectedIds([])
@@ -570,7 +578,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-page p-4 text-fg md:p-6">
-      <div className="mx-auto space-y-4" style={{ maxWidth: TOOLBAR_WIDTH + ROW_GAP + stageSize.width }}>
+      <div className="mx-auto space-y-4" style={{ maxWidth: TOOLBAR_WIDTH + ROW_GAP + MAX_STAGE_WIDTH }}>
         <header>
           <h1 className="text-2xl font-semibold">Panoptica Playground</h1>
           <p className="text-sm text-fg-subtle">
@@ -669,6 +677,14 @@ export default function App() {
               </label>
 
               <button
+                onClick={removeImage}
+                disabled={image === null}
+                className="rounded bg-inset px-3 py-1.5 text-sm text-fg-muted hover:bg-inset-hover disabled:opacity-40"
+              >
+                Remove image
+              </button>
+
+              <button
                 onClick={clearAll}
                 className="rounded bg-inset px-3 py-1.5 text-sm text-fg-muted hover:bg-inset-hover"
               >
@@ -688,8 +704,8 @@ export default function App() {
           {/* Canvas */}
           <div ref={canvasColumnRef} className="min-w-0 flex-1">
             <div
-              className="rounded-lg border border-line-strong bg-surface shadow-sm"
-              style={{ width: displayWidth, height: displayHeight, touchAction: 'none' }}
+              className="flex justify-center overflow-hidden rounded-lg bg-inset shadow-sm ring-1 ring-line-strong"
+              style={{ height: displayHeight, touchAction: 'none' }}
             >
               <Stage
                 ref={stageRef}
@@ -704,7 +720,7 @@ export default function App() {
                 onTouchStart={handlePointerDown}
                 onTouchMove={handlePointerMove}
                 onTouchEnd={handlePointerUp}
-                className={tool === 'select' ? 'cursor-default' : 'cursor-crosshair'}
+                className={`bg-surface ${tool === 'select' ? 'cursor-default' : 'cursor-crosshair'}`}
               >
                 <Layer listening={false}>
                   {image && <KonvaImage image={image} width={stageSize.width} height={stageSize.height} />}
@@ -785,11 +801,11 @@ export default function App() {
 function configFromDraft(draft: SettingsDraft, metrics: MetricInfo[] | null): EvaluationConfig {
   if (!metrics) throw new Error('The metric list has not loaded from the server yet.')
   return {
-    matching: criterionFromDraft('Matching Threshold (MaxBipartiteMatching)', draft.matchingMetric, draft.matchingThreshold, metrics),
+    matching: criterionFromDraft('Matching', draft.matchingMetric, draft.matchingThreshold, metrics),
     decision:
       draft.decisionMetric === null
         ? null
-        : criterionFromDraft('Decision Threshold', draft.decisionMetric, draft.decisionThreshold, metrics),
+        : criterionFromDraft('Decision', draft.decisionMetric, draft.decisionThreshold, metrics),
   }
 }
 
