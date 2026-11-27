@@ -7,7 +7,7 @@ from PIL import Image
 from panoptica import (
     ConnectedComponentsInstanceApproximator,
     InputType,
-    NaiveThresholdMatching,
+    MaxBipartiteMatching,
     Panoptica_Evaluator,
 )
 from panoptica.metrics import Metric
@@ -47,9 +47,10 @@ def _build_evaluator(
     return Panoptica_Evaluator(
         expected_input=InputType.SEMANTIC,
         instance_approximator=ConnectedComponentsInstanceApproximator(),
-        instance_matcher=NaiveThresholdMatching(
+        instance_matcher=MaxBipartiteMatching(
             matching_metric=matching_metric,
             matching_threshold=matching_threshold,
+            strict_threshold=True
         ),
         instance_metrics=instance_metrics,
         decision_metric=decision_metric,

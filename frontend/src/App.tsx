@@ -785,11 +785,11 @@ export default function App() {
 function configFromDraft(draft: SettingsDraft, metrics: MetricInfo[] | null): EvaluationConfig {
   if (!metrics) throw new Error('The metric list has not loaded from the server yet.')
   return {
-    matching: criterionFromDraft('Matching', draft.matchingMetric, draft.matchingThreshold, metrics),
+    matching: criterionFromDraft('Matching Threshold (MaxBipartiteMatching)', draft.matchingMetric, draft.matchingThreshold, metrics),
     decision:
       draft.decisionMetric === null
         ? null
-        : criterionFromDraft('Decision', draft.decisionMetric, draft.decisionThreshold, metrics),
+        : criterionFromDraft('Decision Threshold', draft.decisionMetric, draft.decisionThreshold, metrics),
   }
 }
 

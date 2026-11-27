@@ -69,7 +69,7 @@ export function parseEvalResult(data: unknown): EvalResult {
 }
 
 export function comparatorSymbol(metric: MetricInfo): string {
-  return metric.increasing ? '≥' : '≤'
+  return metric.increasing ? '>' : '<'
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
