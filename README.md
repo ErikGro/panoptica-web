@@ -64,13 +64,14 @@ The response is panoptica's result dictionary, with non-finite values (NaN/inf) 
 
 ## Deployment
 
+Caddy serves the frontend as static files and proxies `/api/*` to the API on `127.0.0.1:8000`. In production the API runs in a Docker container (`server/Dockerfile`) under gunicorn with two workers; `panoptica-server` (Bottle's development server with `debug=True` and `reloader=True`) is for development only.
+
+### panoptica.koflerlab.org (manual)
+
 1. Build the frontend: `cd frontend && npm ci && npm run build`, then copy `frontend/dist/` to `/srv/frontend` on the host.
-2. Run the API so it listens on `127.0.0.1:8000`. Caddy proxies `/api/*` to it.
+2. Run the API so it listens on `127.0.0.1:8000`, e.g. `docker build -t panoptica-server server && docker run -d --restart unless-stopped -p 127.0.0.1:8000:8000 panoptica-server`.
 
-How the API process runs in production is not decided yet. `panoptica-server` starts Bottle's built-in development server with `debug=True` and `reloader=True`, which is not meant for production.
-
-## Server configuration
-### caddyfile:
+Caddyfile:
 ```
 panoptica.koflerlab.org {
     handle /api/* {

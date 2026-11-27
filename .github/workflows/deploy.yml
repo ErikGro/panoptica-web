@@ -1,0 +1,77 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/erikgro/panoptica-web-server:${{ github.sha }}
+  IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build and push server image
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build --label "org.opencontainers.image.source=$IMAGE_SOURCE" -t "$IMAGE" server
+          docker push "$IMAGE"
+
+      - name: Configure SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          install -m 600 /dev/null ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf 'Host deploy\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/deploy_key\n' "$DEPLOY_HOST" "$DEPLOY_USER" > ~/.ssh/config
+
+      - name: Upload frontend
+        run: rsync -az --delete frontend/dist/ deploy:/srv/panoptica/frontend/
+
+      - name: Restart server container
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GITHUB_TOKEN" | ssh deploy docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          ssh deploy sh -s -- "$IMAGE" "$IMAGE_SOURCE" <<'EOF'
+          set -eu
+          trap 'docker logout ghcr.io' EXIT
+          docker pull "$1"
+          docker rm -f panoptica-server
+          docker run -d --name panoptica-server --restart unless-stopped -p 127.0.0.1:8000:8000 "$1"
+          # Only this project's images: other images on the host are not ours to remove.
+          docker image prune -af --filter "label=org.opencontainers.image.source=$2"
+          EOF
+
+      - name: Smoke check
+        run: curl -fsS --retry 10 --retry-delay 3 --retry-all-errors https://panoptica.devrik.de/api/health
