@@ -580,7 +580,7 @@ export default function App() {
     <div className="min-h-screen bg-page p-4 text-fg md:p-6">
       <div className="mx-auto space-y-4" style={{ maxWidth: TOOLBAR_WIDTH + ROW_GAP + MAX_STAGE_WIDTH }}>
         <header>
-          <h1 className="text-2xl font-semibold">Panoptica Playground</h1>
+          <h1 className="text-2xl font-semibold">Panoptica Web</h1>
           <p className="text-sm text-fg-subtle">
             Draw a{' '}
             <span className="font-medium" style={{ color: PRED_COLOR }}>
